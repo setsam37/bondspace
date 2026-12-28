@@ -557,3 +557,515 @@ func checkLive() {
     print("Phase 4 live motion, snapping, energy differences, turning and sounds passed.")
 }
 checkLive()
+
+func checkDiscovery() {
+    var comparisons = 0
+    for entry in Compound.library {
+        let g = entry.model
+        precondition(g.label(g.focus,catalog) == entry.name,entry.name)
+        precondition(g.focus.allSatisfy { g.free($0) == 0 })
+        let notes = g.insight(g.focus,catalog:catalog)
+        for family in notes.families {
+            precondition(notes.members[family]!.isSubset(of:Set(g.focus)))
+            precondition(!notes.members[family]!.isEmpty)
+        }
+        for alternative in entry.alternatives {
+            var start = g
+            let selection = start.selected
+            precondition(start.addModel(catalog[2],at:[5,0,0]))
+            start.selected = selection
+            let changed = start.rearranged(as:alternative)!
+            precondition(changed.sites.mapValues(\.element) == start.sites.mapValues(\.element))
+            precondition(changed.focus == start.focus)
+            precondition(changed.formula(changed.focus) == entry.formula)
+            precondition(changed.label(changed.focus,catalog) == alternative.name)
+            precondition(changed.parts.last == start.parts.last)
+            for i in start.parts.last! { precondition(changed.sites[i]!.p == start.sites[i]!.p) }
+            let back = changed.rearranged(as:entry)!
+            precondition(back.label(back.focus,catalog) == entry.name)
+            comparisons += 1
+        }
+    }
+    var alcohol = Bench.starter
+    precondition(alcohol.fill())
+    let group = alcohol.insight(alcohol.focus,catalog:catalog).members[.alcohol]!
+    precondition(group.count == 3 && group.contains(2))
+    precondition(alcohol.shape(at:2) == "Bent")
+    precondition(alcohol.shape(at:0)!.hasPrefix("Tetrahedral") && alcohol.angles(at:0).count == 6)
+    precondition(alcohol.rearranged(as:Compound.named("Acetone")!) == nil)
+    var acid = Bench()
+    precondition(acid.addModel(catalog[1],at:.zero))
+    let groups = acid.insight(acid.focus,catalog:catalog)
+    precondition(groups.members[.acid]?.count == 12 && groups.members[.alcohol]?.count == 3)
+    print("Phase 5 passed \(Compound.library.count) reference structures, \(comparisons) isomer comparisons, group membership and geometry.")
+}
+
+func checkReactions() {
+    var trials = 0
+    for r in Experiment.all {
+        precondition(r.balanced(r.ratio) && r.balanced(r.ratio.map { $0*2 }))
+        precondition(!r.balanced([]) && !r.balanced(r.ratio.map{_ in 0}))
+        var invalid = r.ratio
+        invalid[0] += 1
+        precondition(!r.balanced(invalid))
+        var t = Trial(r)
+        t.energy = t.barrier - 1
+        precondition(t.blocked != nil)
+        t.catalyst = true
+        precondition(t.blocked == nil)
+        if r.inputs.count > 1 { t.offset = 60; precondition(t.blocked != nil) }
+        let bounce = Collision(t,ar:false)
+        if t.blocked != nil { precondition(bounce.frame(1) == bounce.start) }
+        t.offset = 0
+        t.energy = 100
+        for n in 0...6 {
+            for m in 0...(r.inputs.count == 1 ? 0 : 6) {
+                t.stock = r.inputs.count == 1 ? [n] : [n,m]
+                let table = ReactionTable(t)
+                precondition((t.blocked == nil) == (t.batches > 0))
+                precondition(zip(t.excess,r.inputs).contains { $0 < $1.number })
+                precondition(table.before.sites.count <= Bench.limit)
+                precondition(table.before.sites.mapValues(\.element) == table.after.sites.mapValues(\.element))
+                precondition(table.sources.keys.sorted() == table.destinations.keys.sorted())
+                precondition(table.after.sites.keys.allSatisfy { table.after.free($0) == 0 })
+                precondition(table.before.parts.count == n+m)
+                let expected = zip(r.inputs,t.excess).flatMap { Array(repeating:$0.molecule.name,count:$1) }
+                    + r.outputs.flatMap { Array(repeating:$0.molecule.name,count:$0.number*t.batches) }
+                let found = table.after.parts.map { table.after.label($0,catalog) }
+                precondition(found.sorted() == expected.sorted(),"\(r.id) \(t.stock) \(found)")
+                let ar = Collision(t,ar:true)
+                precondition(ar.frame(0) == ar.start)
+                precondition(ar.frame(1) == (t.batches == 0 ? ar.start : ar.finish))
+                for f: Float in [0,0.25,0.4,0.6,0.85,1] {
+                    let frame = ar.frame(f)
+                    for (id,p) in frame {
+                        precondition(p.x.isFinite && p.y.isFinite && p.z.isFinite)
+                        precondition(p.y >= table.before.sites[id]!.atom.radius-0.0001)
+                    }
+                }
+                trials += 1
+            }
+        }
+    }
+    precondition(Experiment.all[0].energy == -498 && Experiment.all[1].energy == 498)
+    var t = Trial(Experiment.all[0])
+    t.stock = [5,2]
+    precondition(t.limiter == "O₂ limits yield" && t.batches == 2 && t.excess == [1,0])
+    print("Phase 6 passed \(trials) stock combinations, atom IDs, products, limits, equation checks, activation, rebound and AR heights.")
+}
+checkDiscovery()
+checkReactions()
+
+func checkPuzzles() {
+    var progress = PuzzleProgress()
+    let rounds = Puzzle.rounds
+    precondition(Set(rounds.map(\.id)).count == rounds.count)
+    for (idx,round) in rounds.enumerated() {
+        progress.index = idx
+        var graph = round.start
+        progress.check(graph)
+        precondition(!round.matches(graph) && round.accepts(graph))
+        precondition(!round.hint(for:graph).isEmpty)
+        if round.isRepair {
+            precondition(round.source!.formula == round.target.formula)
+            let wrong = round.choices.first { $0 != round.answer }!
+            progress.classify(wrong,in:graph)
+            precondition(!progress.classified && progress.wrong == nil)
+            var missing = graph
+            missing.remove([0])
+            precondition(!round.accepts(missing))
+            // Even a same-formula model must use the original atom IDs.
+            var replaced = graph
+            replaced.remove([0])
+            replaced.insert(graph.sites[0]!.element,at:.zero)
+            precondition(!round.accepts(replaced))
+            for edge in graph.edges {
+                graph.cutForPuzzle(edge)
+                precondition(round.accepts(graph) && !round.matches(graph))
+            }
+        } else {
+            for id in round.target.model.sites.keys.sorted().reversed() {
+                let atom = round.target.model.sites[id]!
+                precondition(round.remaining(atom.element,in:graph) > 0)
+                graph.insert(atom.element,at:atom.p)
+                precondition(round.accepts(graph) && !round.matches(graph))
+            }
+            var extra = graph
+            extra.insert("H",at:.zero)
+            precondition(!round.accepts(extra))
+        }
+        var pool = Dictionary(grouping:graph.sites.keys.sorted()) { graph.sites[$0]!.element }
+        var map = [Int:Int]()
+        for i in round.target.model.sites.keys.sorted() {
+            map[i] = pool[round.target.model.sites[i]!.element]!.removeLast()
+        }
+        var undo = Timeline()
+        for edge in round.target.model.edges.reversed() {
+            undo.save(graph)
+            precondition(graph.attach(map[edge.b]!,map[edge.a]!,order:edge.order))
+        }
+        precondition(round.matches(graph))
+        let q = simd_quatf(angle:2,axis:[0,1,0])
+        graph.rotate(graph.focus,q)
+        precondition(round.matches(graph))
+        var wrongOrder = graph
+        let b = wrongOrder.edges[0]
+        wrongOrder.edges[0] = Bond(a:b.a,b:b.b,order:b.order == 2 ? 1 : 2)
+        precondition(!round.matches(wrongOrder))
+        graph = undo.travel(graph,redo:false)
+        precondition(!round.matches(graph))
+        graph = undo.travel(graph,redo:true)
+        progress.check(graph)
+        if let answer = round.answer {
+            precondition(!progress.solved.contains(round.id))
+            let wrong = round.choices.first { $0 != answer }!
+            progress.classify(wrong,in:graph)
+            precondition(progress.wrong == wrong && !progress.solved.contains(round.id))
+            progress.classify(answer,in:graph)
+            precondition(progress.classified)
+        }
+        precondition(progress.solved.contains(round.id))
+        progress.check(round.start)
+        precondition(!progress.classified && progress.solved.contains(round.id))
+    }
+    precondition(progress.next == nil && progress.solved.count == 15)
+    // A four-edit repair of dimethyl ether to ethanol, without any new atoms.
+    let first = rounds.first { $0.isRepair }!
+    var g = first.start
+    let hydrogen = g.neighbors(0).first { g.sites[$0]!.element == "H" }!
+    g.cutForPuzzle(g.edge(1,2)!)
+    g.cutForPuzzle(g.edge(0,hydrogen)!)
+    precondition(g.attach(0,2,order:1) && g.attach(1,hydrogen,order:1))
+    precondition(first.matches(g))
+    print("Puzzles passed all 15 levels, 6 classification gates, cut/rejoin, fixed atoms, order, rotation, undo and replay.")
+}
+checkPuzzles()
+
+func checkFinish() {
+    var methane = Bench()
+    methane.insert("C",at:.zero)
+    precondition(methane.fill())
+    let body = LiveBody(methane,ar:false)
+    body.bloom(1)
+    var peak:Float = 0
+    for f in 0..<90 { body.advance(1.0/60); if f < 30 { peak = max(peak,body.unrest) } }
+    precondition(peak > 0.1 && peak < 0.8 && body.unrest < 0.25,"\(peak) \(body.unrest)")
+    // Near joins stay quick. Far ones never leap across the bench in a frame.
+    let bond = methane.edges[0], rest = PullDynamics.world(methane,ar:false)
+    for gap:Float in [0.1,1,3,5] {
+        var from = rest
+        from[bond.b]! += [gap,0,0]
+        let a = BondArrival(graph:methane,from:from,bond:bond,ar:false)
+        precondition(a.duration >= 0.15 && a.duration <= 0.46 && (gap > 1 || a.duration < 0.16))
+        var old = a.frame(0), t:Float = 0, leap:Float = 0
+        while t < 0.5 { t += 1/60; let p = a.frame(t); leap = max(leap,simd_distance(p[bond.b]!,old[bond.b]!)); old = p }
+        precondition(old == a.end && leap < 0.62,"\(gap) \(leap)")
+    }
+    // A pull may lift a tabletop model. Snapping must not make it hop.
+    for m in catalog {
+        var g = Bench()
+        precondition(g.addModel(m,at:.zero))
+        for b in g.edges {
+            let pull = PullDynamics(g,edge:b,ar:true,path:.share)!
+            for f in 0..<45 { pull.drive(min(1,Float(f)/40),along:[0.2,0.9,0.1]); pull.advance(1.0/60) }
+            let before = pull.visible()
+            precondition(pull.release() != nil)
+            let after = pull.visible()
+            for i in pull.ids { precondition(simd_distance(before[i]!,after[i]!) < 0.08,"\(m.name) \(simd_distance(before[i]!,after[i]!))") }
+        }
+    }
+    print("Finish passed the solved ripple and paced arrivals.")
+}
+checkFinish()
+
+/// Every molecule a set of atoms can make, found by trying all bond orders
+/// between the heavy atoms and filling the rest with hydrogen.
+func isomers(_ inventory:[String:Int]) -> [Bench] {
+    let room = ["C":4,"N":3,"O":2]
+    let heavy = ["C","N","O"].flatMap { Array(repeating:$0,count:inventory[$0] ?? 0) }
+    let pairs = heavy.indices.flatMap { a in heavy.indices.filter { $0 > a }.map { (a,$0) } }
+    var found = [Bench]()
+    for code in 0..<Int(pow(4.0,Double(pairs.count))) {
+        var used = [Int](repeating:0,count:heavy.count), rest = code, links = [(Int,Int,Int)]()
+        for (a,b) in pairs {
+            let order = rest%4
+            rest /= 4
+            if order > 0 { links.append((a,b,order)); used[a] += order; used[b] += order }
+        }
+        let open = heavy.indices.map { room[heavy[$0]]!-used[$0] }
+        guard open.allSatisfy({ $0 >= 0 }),open.reduce(0,+) == inventory["H"] ?? 0 else { continue }
+        var g = Bench()
+        for e in heavy { g.insert(e,at:.zero) }
+        for (a,b,order) in links { g.edges.append(Bond(a:a,b:b,order:order)) }
+        guard g.fragment(0).count == heavy.count else { continue }
+        for (i,n) in open.enumerated() {
+            for _ in 0..<n { let h = g.insert("H",at:.zero)!; g.edges.append(Bond(a:i,b:h,order:1)) }
+        }
+        if !found.contains(where:{ $0.matches($0.sites.keys.sorted(),g) }) { found.append(g) }
+    }
+    return found
+}
+
+func checkWits() {
+    // Each riddle, restated as a rule, must fit one molecule and no other.
+    typealias Rule = (Bench)->Bool
+    func ids(_ g:Bench,_ e:String) -> [Int] { g.sites.keys.filter { g.sites[$0]!.element == e }.sorted() }
+    func touching(_ g:Bench,_ i:Int,_ e:String) -> [Int] { g.neighbors(i).filter { g.sites[$0]!.element == e } }
+    func order(_ g:Bench,_ a:String,_ b:String) -> [Int] {
+        g.edges.filter { Set([g.sites[$0.a]!.element,g.sites[$0.b]!.element]) == Set([a,b]) }.map(\.order)
+    }
+    func ends(_ g:Bench) -> [Int] { ids(g,"C").filter { touching(g,$0,"C").count == 1 } }
+    let any:Rule = { _ in true }
+    let rules:[String:Rule] = [
+        "Build/Water":any, "Build/Methane":any, "Build/Ammonia":any,
+        "Build/Carbon dioxide":{ !$0.edges.contains { $0.order == 1 } },
+        "Build/Ethene":any, "Build/Ethyne":any, "Build/Methanol":any,
+        "Build/Ethanol":{ g in ids(g,"O").allSatisfy { touching(g,$0,"H").count == 1 } },
+        "Build/Acetic acid":{ g in order(g,"C","C").count == 1 && order(g,"C","O").contains(2) &&
+            ids(g,"C").contains { touching(g,$0,"O").count == 2 } },
+        "Dimethyl ether/Ethanol":{ g in ids(g,"O").allSatisfy { touching(g,$0,"C").count == 1 } },
+        "Ethanol/Dimethyl ether":{ g in ids(g,"O").allSatisfy { touching(g,$0,"H").isEmpty } },
+        "Propanal/Acetone":{ g in ends(g).count == 2 && ends(g).allSatisfy { touching(g,$0,"O").isEmpty && touching(g,$0,"H").count == 3 } },
+        "Acetone/Propanal":{ g in ends(g).contains { i in g.neighbors(i).contains { g.sites[$0]!.element == "O" && g.edge(i,$0)!.order == 2 } } },
+        "1-Propanol/Isopropyl alcohol":{ g in ids(g,"O").allSatisfy { o in touching(g,o,"H").count == 1 && touching(g,o,"C").allSatisfy { touching(g,$0,"C").count == 2 } } },
+        "Acetic acid/Methyl formate":{ g in order(g,"C","C").isEmpty && g.edges.contains { $0.order == 2 } }
+    ]
+    let groups = ["alcohol","ether","ester","ketone","aldehyde","acid"]
+    for round in Puzzle.rounds {
+        guard let rule = rules[round.id] else { preconditionFailure("No rule for \(round.id)") }
+        let fits = isomers(round.inventory).filter(rule)
+        precondition(fits.count == 1 && round.target.model.matches(round.target.model.sites.keys.sorted(),fits[0]),"\(round.id) fits \(fits.count)")
+        let text = round.riddle.lowercased()
+        precondition(!text.isEmpty && text.count <= 130,"\(round.id) riddle length \(text.count)")
+        precondition(!text.contains(round.target.name.lowercased()) && !groups.contains { text.split(whereSeparator:{ !$0.isLetter }).contains(Substring($0)) },"\(round.id) gives itself away")
+        precondition(!round.clue.contains("target to see"),"a hidden card cannot be turned")
+    }
+    precondition(Set(Puzzle.rounds.map(\.riddle)).count == Puzzle.rounds.count)
+
+    // Each level keeps its own record. Wins saved by the last version are See it.
+    var p = PuzzleProgress(solved:["Build/Water"])
+    precondition(p.level == .see && p.isSolved(0) && p.count == 1)
+    p.level = .name
+    precondition(!p.isSolved(0) && p.count == 0)
+    let water = Puzzle.rounds[0].target.model
+    p.check(water)
+    precondition(p.isSolved(0) && p.count == 1 && p.next == 1)
+    p.level = .riddle
+    precondition(!p.isSolved(0))
+    precondition(Set(PuzzleProgress.known).isSuperset(of:p.solved) && PuzzleProgress.known.count == Puzzle.rounds.count*Level.allCases.count)
+
+    // The card.
+    for level in Level.allCases {
+        var card = Glance(level)
+        precondition(card.showing == (level == .see || level == .glimpse))
+        for _ in 0..<290 { card.advance(1.0/60) }
+        precondition(card.showing == (level == .see || level == .glimpse),"\(level) hid early")
+        for _ in 0..<20 { card.advance(1.0/60) }
+        precondition(card.showing == (level == .see) && card.seconds == 0 && card.peeks == 0)
+        card.peek()
+        precondition(card.showing && card.peeks == (level == .see ? 0 : 1))
+        card.peek()
+        precondition(card.peeks <= 1,"a peek already open is not a second one")
+        for _ in 0..<400 { card.advance(1.0/60) }
+        precondition(card.showing == (level == .see))
+    }
+
+    // A finished molecule that is not the answer is named, never called broken.
+    let repair = Puzzle.rounds.first { $0.id == "Ethanol/Dimethyl ether" }!, build = Puzzle.rounds.first { $0.id == "Build/Ethanol" }!
+    precondition(build.rival(Compound.named("Dimethyl ether")!.model) == "Dimethyl ether")
+    precondition(build.rival(build.target.model) == nil && build.rival(Bench()) == nil)
+    precondition(repair.rival(repair.start) == "Ethanol")
+    var open = build.target.model
+    open.remove([open.sites.keys.max()!])
+    precondition(build.rival(open) == nil)
+    let odd = isomers(["C":2,"H":4,"O":2]).first { g in Compound.library.allSatisfy { !g.matches(g.sites.keys.sorted(),$0.model) } }!
+    precondition(Puzzle.rounds.first { $0.id == "Build/Acetic acid" }!.rival(odd) == "")
+
+    // Forming a bond is always the stronger feeling.
+    for order in 1...3 {
+        for energy in [146,347,467,614,745,945] { precondition(Feel.form(order,energy) > Feel.rupture(energy)+0.2) }
+    }
+    func loudness(_ t:Tone) -> Float { let s = t.samples(44100); return s.map { $0*$0 }.reduce(0,+)/Float(s.count) }
+    precondition(loudness(.rupture) < loudness(.single) && Tone.rupture.seconds > 0.4)
+
+    // Idle frames are skipped, but no time is lost and a touch is never late.
+    var pace = Pace(), total = 0.0, steps = 0
+    for _ in 0..<600 { if let dt = pace.step(1.0/60,busy:false) { total += dt; steps += 1 } }
+    precondition(steps <= 340 && abs(total-10) < 0.05,"\(steps) \(total)")
+    precondition((0..<60).allSatisfy { _ in pace.step(1.0/60,busy:true) != nil })
+    print("Wits passed \(rules.count) single-answer riddles, separate records, card timing, near misses, touch strength and idle pacing.")
+}
+checkWits()
+
+func checkStory() {
+    let beats = Story.chapter
+    let troubles = beats.compactMap { beat -> Trouble? in if case .trouble(let t) = beat { return t }; return nil }
+    precondition(troubles.map(\.want.name) == ["Acetone","Ethanol","Ethene"])
+    precondition(troubles.map(\.from.name) == ["Isopropyl alcohol","Dimethyl ether","Ethanol"])
+    // What he makes in one scene is what he has in the next.
+    precondition(troubles[1].want.name == troubles[2].from.name)
+    if case .page = beats.first!,case .page = beats.last! {} else { preconditionFailure("starts and ends on a page") }
+
+    func atom(_ g:Bench,_ e:String,_ test:(Int)->Bool = { _ in true }) -> Int { g.sites.keys.sorted().first { g.sites[$0]!.element == e && test($0) }! }
+    func hydrogen(_ g:Bench,on i:Int) -> Int { g.neighbors(i).first { g.sites[$0]!.element == "H" }! }
+    for (n,t) in troubles.enumerated() {
+        var g = t.start
+        precondition(t.accepts(g) && !t.solved(g) && t.room(g) == 0 && g.selected == nil)
+        precondition(!t.hints.isEmpty && !t.status(g).isEmpty)
+        let o = atom(g,"O")
+        switch n {
+        case 0:
+            let c = g.neighbors(o).first { g.sites[$0]!.element == "C" }!
+            let a = hydrogen(g,on:o), b = hydrogen(g,on:c)
+            g.cutForPuzzle(g.edge(o,a)!)
+            precondition(!t.solved(g) && t.accepts(g) && t.room(g)! == -467 && t.status(g).contains("open"))
+            g.cutForPuzzle(g.edge(c,b)!)
+            precondition(g.attach(c,o,order:2))
+            // The target is there, but two loose hydrogens are not finished.
+            precondition(!t.solved(g) && t.status(g).contains("2"))
+            precondition(g.attach(a,b,order:1))
+        case 1:
+            let ends = g.neighbors(o), h = hydrogen(g,on:ends[0])
+            g.cutForPuzzle(g.edge(o,ends[1])!)
+            g.cutForPuzzle(g.edge(ends[0],h)!)
+            precondition(g.attach(ends[0],ends[1],order:1) && g.attach(o,h,order:1))
+        default:
+            // A wrong turn first: ethanal and hydrogen are real, but no help.
+            var wrong = g
+            let c = g.neighbors(o).first { g.sites[$0]!.element == "C" }!, a = hydrogen(g,on:o), b = hydrogen(g,on:c)
+            wrong.cutForPuzzle(wrong.edge(o,a)!)
+            wrong.cutForPuzzle(wrong.edge(c,b)!)
+            precondition(wrong.attach(c,o,order:2) && wrong.attach(a,b,order:1))
+            precondition(!t.solved(wrong) && t.status(wrong) == t.flops["Ethanal"]!)
+            let far = g.neighbors(c).first { g.sites[$0]!.element == "C" }!, h = hydrogen(g,on:far)
+            g.cutForPuzzle(g.edge(c,o)!)
+            g.cutForPuzzle(g.edge(far,h)!)
+            precondition(g.attach(c,far,order:2) && g.attach(o,h,order:1))
+        }
+        precondition(t.solved(g),"\(t.want.name)")
+        // The page that follows says the room is cold or warm. It has to be.
+        precondition((t.room(g)! < 0) == t.chills && abs(t.room(g)!) > 20,"\(t.want.name) \(t.room(g)!)")
+        var short = g
+        short.remove([short.sites.keys.max()!])
+        precondition(!t.accepts(short) && !t.solved(short))
+        for name in t.flops.keys { precondition(Compound.named(name) != nil,name) }
+    }
+
+    var p = StoryProgress()
+    precondition(p.trouble == nil && p.page != nil)
+    var pages = 0, scenes = 0
+    while !p.finished {
+        if let t = p.trouble { scenes += 1; precondition(!p.advance() && !t.ask.isEmpty); p.won = true; precondition(p.advance()) }
+        else { pages += 1; precondition(p.advance()) }
+    }
+    precondition(scenes == 3 && pages == beats.count-3-1 && p.page != nil)
+    precondition(StoryProgress(beat:999).beat == 0 && StoryProgress(beat:-1).beat == 0)
+    for case .page(let page) in beats {
+        precondition(!(page.caption+page.line).isEmpty && page.caption.count < 120 && page.line.count < 130,page.caption)
+        for mark in page.art.marks { precondition(!Pen.steps(mark.d).isEmpty,"bad path \(mark.d.prefix(40))") }
+    }
+    print("Story passed \(scenes) solvable scenes, unfinished leftovers, a wrong turn, hot and cold, and \(pages+1) pages.")
+}
+func checkNotebook() {
+    func first(_ s:String) -> String { Notebook.find(s).first?.name ?? "-" }
+    let asks = ["acetone":"Acetone","Nail polish remover":"Acetone","rubbing alcohol":"Isopropyl alcohol","isopropanol":"Isopropyl alcohol",
+                "  VINEGAR ":"Acetic acid","h2o":"Water","CO2":"Carbon dioxide","CH3CH2OH":"Ethanol","C₂H₆O":"Ethanol","CH3OCH3":"Dimethyl ether",
+                "propan-2-one":"Acetone","ethylene":"Ethene","hand sanitizer":"Ethanol","acetne":"Acetone","isoproponal":"Isopropyl alcohol","C3H8":"Propane","nh3":"Ammonia"]
+    for (q,want) in asks { precondition(first(q) == want,"\(q) gave \(first(q))") }
+    precondition(Set(Notebook.find("C3H8O").map(\.name)) == ["1-Propanol","Isopropyl alcohol","Ethyl methyl ether"])
+    precondition(Notebook.find("").count == Compound.library.count && Notebook.find("xyzzyx").isEmpty && Notebook.find("C99").isEmpty)
+    // Every molecule in it can be walked through one atom at a time.
+    for c in Compound.library {
+        let s = Structure(guide:c)
+        precondition(s.atoms.count == c.model.sites.count && s.bonds.count == c.model.edges.count)
+        for n in 1..<s.atoms.count {
+            let step = s.bonds.filter { $0.b == n }
+            precondition(step.count == 1 && step[0].a < n && step[0].energy(s) != nil,"\(c.name) step \(n)")
+            precondition(!s.step(n).isEmpty)
+        }
+        var g = Bench()
+        precondition(g.addModel(s,at:.zero) && g.matches(g.focus,c.model),c.name)
+    }
+    print("Notebook passed \(asks.count) searches and \(Compound.library.count) step-by-step guides.")
+}
+checkStory()
+checkNotebook()
+
+func checkShop() {
+    precondition(Shop.orders.count == 5 && Set(Shop.orders.map(\.want.name)).count == 5)
+    func mass(_ c:Compound) -> Int { Shop.mass(c.model,c.model.focus) }
+    precondition(mass(Compound.named("Water")!) == 18 && mass(Compound.named("Acetone")!) == 58 && mass(Compound.named("Carbon dioxide")!) == 44)
+    // Every order, with what a good solution leaves over. Atoms must balance.
+    let answers:[String:[(String,[String:Int])]] = [
+        "Acetone":[("Rubbing alcohol",["Acetone":1,"Hydrogen":1]),("Glycerin",["Acetone":1,"Hydrogen peroxide":1])],
+        "Carbon dioxide":[("Vinegar",["Carbon dioxide":1,"Methane":1])],
+        "Water":[("Peroxide, two of them",["Water":2,"Oxygen":1]),("Hand sanitizer",["Water":1,"Ethene":1])],
+        "Ethene":[("Camping gas",["Ethene":1,"Methane":1]),("Hand sanitizer",["Ethene":1,"Water":1])],
+        "Acetic acid":[("Wine and air",["Acetic acid":1,"Water":1]),("Glycerin",["Acetic acid":1,"Methanol":1])]
+    ]
+    for order in Shop.orders {
+        precondition(order.shelf.count == 3 && Set(order.shelf.map(\.label)).count == 3)
+        let good = answers[order.want.name]!
+        var best = 0.0
+        for (label,parts) in good {
+            let stock = order.shelf.first { $0.label == label }!
+            var made = [String:Int]()
+            for (name,n) in parts { for (e,k) in Puzzle.counts(Compound.named(name)!.model) { made[e,default:0] += k*n } }
+            precondition(made == Puzzle.counts(stock.start),"\(order.want.name) from \(label) does not balance")
+            precondition(stock.couldMake(order.want))
+            best = max(best,Double(mass(order.want)*parts[order.want.name]!)/Double(Shop.mass(stock.start,Array(stock.start.sites.keys))))
+        }
+        precondition(abs(order.best-best) < 0.01,"\(order.want.name) best \(best)")
+        // Exactly one shelf item is a dead end, and it is missing atoms.
+        let dead = order.shelf.filter { s in !good.contains { $0.0 == s.label } }
+        precondition(dead.count == 3-good.count && dead.allSatisfy { !$0.couldMake(order.want) },order.want.name)
+        for stock in order.shelf {
+            let g = stock.start
+            precondition(g.parts.count == stock.parts.count && g.selected == nil && stock.accepts(g))
+            let ids = g.sites.keys.sorted()
+            for i in ids { for j in ids where i < j && !g.fragment(i).contains(j) { precondition(simd_distance(g.sites[i]!.p,g.sites[j]!.p) > 1.4,"\(stock.label) overlaps") } }
+        }
+        for name in order.flops.keys { precondition(Compound.named(name) != nil,name) }
+        for text in [order.need,order.thanks,order.clue]+order.flops.values { precondition(!text.isEmpty && text.count < 125,text) }
+        let given = order.need.lowercased()
+        precondition(!given.contains(order.want.name.lowercased()),"an order never names the molecule")
+        precondition(order.reaction(to:order.want.name) == order.thanks && order.reaction(to:"Glycerol") != order.thanks && !order.reaction(to:"C₂H₄O").isEmpty)
+    }
+
+    // Doubling: nothing to see for most of it, then it fills.
+    var fill = Filling(moles:1.36)
+    precondition(abs(fill.full-79.4) < 0.2 && fill.level < 1e-20 && fill.text == "1")
+    var time = 0.0, unseen = 0.0, window = 0.0
+    while fill.level < 1.05 && time < 30 { fill.pour(1.0/60); time += 1.0/60; if fill.level < 0.02 { unseen += 1.0/60 }; if abs(fill.level-1) <= 0.05 { window += 1.0/60 } }
+    precondition(time > 6 && time < 14 && unseen > 3 && window > 0.18,"\(time) \(unseen) \(window)")
+    for _ in 0..<600 { fill.pour(1.0/60) }
+    precondition(fill.spilled && fill.level <= 1.26)
+    var small = Filling(moles:1)
+    while small.doublings < 10 { small.pour(0.01) }
+    precondition(small.text.hasPrefix("1,0") && Filling.words(3.2e24) == "3.2 × 10²⁴",small.text)
+
+    // A whole shift.
+    var shop = ShopProgress()
+    precondition(shop.stage == .front && !shop.takeStock(0))
+    for (n,order) in Shop.orders.enumerated() {
+        precondition(shop.order.want.name == order.want.name)
+        shop.takeOrder()
+        precondition(shop.stage == .shelf && shop.takeStock(0) && shop.stage == .bench)
+        shop.wait(30)
+        let used = n == 1 ? 0.0 : order.best
+        precondition(shop.bottle(n == 1 ? "Methane" : order.want.name,share:used) && shop.stage == .fill)
+        shop.serve(level:n == 2 ? 0.5 : 1.02)
+        precondition(shop.stage == .served)
+        let s = shop.score!
+        precondition(s.right == (n != 1) && s.wait == 100 && (n == 2 ? s.fill < 40 : s.fill == 100))
+        precondition(n == 1 ? s.tip == 0 : s.tip > 0,"\(s)")
+        if n != 1 { precondition(s.atoms == 100) }
+        shop.next()
+    }
+    precondition(shop.stage == .closed && shop.tips > 12 && shop.tips < 25 && shop.served == 4)
+    var slow = ShopProgress()
+    slow.takeOrder(); slow.wait(400); _ = slow.takeStock(0); _ = slow.bottle("Acetone",share:0.5); slow.serve(level:3)
+    precondition(slow.score!.wait == 40 && slow.score!.fill == 30 && slow.score!.atoms < 60 && slow.score!.tip < 4)
+    print("Shop passed 5 orders, \(Shop.orders.flatMap(\.shelf).count) shelf items, balanced atoms, doubling, scoring and a full shift.")
+}
+checkShop()

@@ -33,6 +33,9 @@ final class LabScene: NSObject {
     private var recycledShadows:[Int:ModelEntity] = [:]
     private var recycledRods:[[Int]:[ModelEntity]] = [:]
     private var live:LiveBody?
+    private var pace = Pace()
+    private weak var contactMarks:Entity?
+    private var party:(time:Double,full:Bool,round:Int)?
     private var fresh = [Bond]()
     private var impactEnergy:Int?
     private var holdAtom:Int?
@@ -77,6 +80,9 @@ final class LabScene: NSObject {
     private var anchor: AnchorEntity?
     private let rig = Entity()
     private var trace: Task<Void, Never>?
+    private var collision: Collision?
+    private var collisionStart: Double = 0
+    private var reactionTable: ReactionTable?
     private var update: Cancellable?
     private var lastCheck: CFTimeInterval = 0
     private var zoom: Float = 1
@@ -110,6 +116,10 @@ final class LabScene: NSObject {
         clear()
         let v = ARView(frame: .zero, cameraMode: ar ? .ar : .nonAR, automaticallyConfigureSession: false)
         view = v
+        // None of these effects are used. Two pixels per point look the same on
+        // smooth spheres and cost less than half of three.
+        v.renderOptions = [.disableMotionBlur,.disableDepthOfField,.disableCameraGrain]
+        v.contentScaleFactor = min(2,UIScreen.main.scale)
         v.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(tap)))
         // A single tap acts at once. A second tap then centers the molecule.
         let double = UITapGestureRecognizer(target:self,action:#selector(doubleTap))
@@ -190,12 +200,17 @@ final class LabScene: NSObject {
         let dt = min(0.05,max(0,now-frameTime))
         frameTime = now
         frameCamera(view)
+        lab?.stepCard(dt)
+        lab?.stepShop(dt)
+        lab?.senses.doze(now)
         if let goal = zoomGoal {
             zoom += (goal-zoom)*Float(1-exp(-9*dt))
             if abs(goal-zoom) < 0.002 { zoom = goal; zoomGoal = nil }
             transform()
         }
+        if let collision { animateCollision(collision, now) }
         stepAssembly(now)
+        stepParty(now)
         if let e = heldName, let p = heldPoint, held != nil {
             aim(e,at:p,existing:looseID,now:now)
         }
@@ -218,12 +233,14 @@ final class LabScene: NSObject {
                     lab?.senses.sustain(.stretch,level:Double(Bond.resistance(x))*gain,pitch:Double(x))
                 }
             }
-        } else if held == nil,arrival == nil,lab?.mode == .sandbox,!balls.isEmpty,
+        } else if held == nil,arrival == nil,lab?.editing == true,!balls.isEmpty,
                   !UIAccessibility.isReduceMotionEnabled {
             if live == nil { startLive() }
-            if let live {
-                live.heat = Float(lab?.layers.temperature ?? 0)
-                live.advance(dt)
+            let heat = Float(lab?.layers.temperature ?? 0)
+            let busy = heat > 0.05 || gestureStart != nil || turnStart != nil || (live?.unrest ?? 1) > 0.3
+            if let live,let step = pace.step(dt,busy:busy) {
+                live.heat = heat
+                live.advance(step)
                 applyAssembly(grounded(live.positions),final:gestureStart == nil && turnStart == nil)
             }
         }
@@ -260,13 +277,13 @@ final class LabScene: NSObject {
         return out
     }
     private func startLive(_ pose:[Int:V3] = [:],_ speed:[Int:V3] = [:]) {
-        guard let lab,lab.mode == .sandbox,!UIAccessibility.isReduceMotionEnabled else { return }
+        guard let lab,lab.editing,!UIAccessibility.isReduceMotionEnabled else { return }
         live = LiveBody(lab.bench,ar:lab.isAR,pose:pose,velocity:speed)
     }
     /// Redraw the bench, then let the live body carry every atom from where it
     /// was on screen, at the speed it had, to its new resting place.
     func settle() {
-        guard let lab,lab.mode == .sandbox,anchor != nil,!UIAccessibility.isReduceMotionEnabled else { render(); return }
+        guard let lab,lab.editing,anchor != nil,!UIAccessibility.isReduceMotionEnabled else { render(); return }
         let from = currentPose(), speed = motion?.velocity ?? live?.velocities ?? [:]
         render()
         let kept = from.filter{balls[$0.key] != nil}
@@ -285,6 +302,8 @@ final class LabScene: NSObject {
     }
 
     private func clearModels() {
+        collision = nil
+        reactionTable = nil
         clearHold()
         live = nil
         arrival = nil
@@ -396,11 +415,15 @@ final class LabScene: NSObject {
 
     @objc private func drag(_ gesture: UIPanGestureRecognizer) {
         guard let view, anchor != nil, lab?.phase != .tracing else { return }
-        if lab?.mode == .sandbox { benchPan(gesture,view); return }
+        if lab?.editing == true { benchPan(gesture,view); return }
         let t = gesture.translation(in: view)
         gesture.setTranslation(.zero, in: view)
         yaw += Float(t.x) * 0.011
-        pitch = min(1.52,max(-1.52,pitch + Float(t.y)*0.011))
+        // The reaction flight uses table-local heights. Keep the up axis
+        // vertical in AR, including when the user rotates the set before a run.
+        if lab?.experimenting != true || lab?.isAR != true {
+            pitch = min(1.52,max(-1.52,pitch + Float(t.y)*0.011))
+        }
         transform()
     }
     @objc private func pinch(_ gesture: UIPinchGestureRecognizer) {
@@ -445,7 +468,7 @@ final class LabScene: NSObject {
         guard let lab, let view else { return }
         let p = g.location(in: view)
         if !lab.active { place(p); return }
-        if lab.mode == .sandbox {
+        if lab.editing {
             takeOver()
             if lab.tool == .free {
                 let atom = hit(p)
@@ -458,7 +481,16 @@ final class LabScene: NSObject {
         }
         guard let item = view.entity(at: p) else { return }
         if item.name == "next" { lab.addAtom(); return }
-        if lab.mode == .react && lab.phase == .question {
+        if lab.experimenting, let table = reactionTable {
+            guard lab.phase != .tracing, item.name.hasPrefix("a"),
+                  let i = Int(item.name.dropFirst()), let site = table.before.sites[i] else { return }
+            lab.tracked = lab.tracked == i ? nil : i
+            render()
+            if lab.tracked != nil {
+                let destination = lab.phase == .products ? " → " + (table.destinations[i] ?? "") : ""
+                lab.say(site.atom.title + " · " + (table.sources[i] ?? "") + destination)
+            }
+        } else if lab.mode == .react && lab.phase == .question {
             if item.name == "source" { lab.answer(true) }
             else if item.name == "other" { lab.answer(false) }
             else { lab.say("Pick a gold carbon atom.") }
@@ -574,13 +606,19 @@ final class LabScene: NSObject {
         clearModels()
         if reset { gestureStart = nil; zoomGoal = nil; pulling = nil; zoom=1; yaw = lab.mode == .react ? 0 : -0.34; pitch = lab.isAR ? -0.32 : 0.20 }
         defer { transform() }
-        if lab.mode == .sandbox {
+        if lab.editing {
             yaw = 0
             pitch = 0
             drawBench(lab.bench)
         } else if lab.mode != .react {
             let m = lab.structure
             positions = draw(m,center:.zero,scale:0.235/m.diameter,count:lab.mode == .build ? lab.count : nil)
+        } else if lab.experimenting {
+            let table = ReactionTable(lab.trial)
+            reactionTable = table
+            if reset { zoom = table.scale }
+            pitch = lab.isAR ? 0 : pitch
+            drawBench(lab.phase == .products ? table.after : table.before)
         } else if lab.phase == .products {
             draw(lab.catalog[10],center:[-0.076,-0.027,0],scale:0.019)
             draw(lab.catalog[2],center:[0.074,-0.027,0],scale:0.025)
@@ -743,7 +781,10 @@ private final class BondFlare: UIView {
 extension LabScene {
     private func drawBench(_ g:Bench) {
         guard let lab else { return }
-        let layers = lab.layers
+        let experiment = lab.experimenting
+        var layers = experiment ? Layers() : lab.layers
+        if experiment { layers.hydrogen = false }
+        let marked = lab.marked
         let extra:[String:UIColor] = ["Cl":.systemGreen,"F":.systemMint,"S":.systemYellow,"Br":.brown,"I":.purple]
         var world = [Int:V3]()
         let components = g.parts
@@ -785,7 +826,19 @@ extension LabScene {
                 }
                 balls[i] = ball
                 ball.collision = CollisionComponent(shapes:[.generateSphere(radius:radius*1.12)])
-                if i == g.selected {
+                if marked.contains(i) || (experiment && lab.tracked == i) {
+                    let color: UIColor = experiment ? gold : .systemCyan
+                    let glow = sphere(in:node,p,radius:radius*1.13,color:color,text:"",glow:true,hit:false)
+                    glow.model?.materials = [SimpleMaterial(color:color.withAlphaComponent(0.38),roughness:1,isMetallic:false)]
+                    orbit.append((i,glow,.zero))
+                    for k in 0..<26 {
+                        let t = Float(k)*2*Float.pi/26
+                        let offset = V3(cos(t),sin(t),0)*radius*1.23
+                        let bead = sphere(in:node,p+offset,radius:0.00125,color:color,text:"",glow:true,hit:false)
+                        orbit.append((i,bead,offset))
+                    }
+                }
+                if i == g.selected && !marked.contains(i) {
                     // Dotted orbits keep the selected atom visible from any direction.
                     let halo = Entity()
                     halo.position = p
@@ -827,6 +880,25 @@ extension LabScene {
                     align(rods,a,end)
                 } else { rods = link(in:node,a,end,scale:unit,order:count) }
                 movingLinks.append((b,rods))
+                if layers.polarity {
+                    // A short dotted density cue follows the more electronegative
+                    // end of this particular bond, including when net pulls cancel.
+                    let diff = g.sites[b.a]!.chi - g.sites[b.b]!.chi
+                    if abs(diff) >= 0.15 {
+                        let id = diff > 0 ? b.a : b.b
+                        let v = displayed[b.other(id)]! - displayed[id]!
+                        let axis = simd_length(v) > 0.0001 ? simd_normalize(v) : V3(1,0,0)
+                        let side = simd_normalize(simd_cross(axis,abs(axis.z) < 0.9 ? V3(0,0,1) : V3(0,1,0)))
+                        let up = simd_cross(axis,side)
+                        let n = min(10,3+Int(abs(diff)*4))
+                        for k in 0..<n {
+                            let t = 2*Float.pi*Float(k)/Float(n)
+                            let offset = axis * (g.sites[id]!.atom.radius * unit) + (cos(t)*side + sin(t)*up)*0.006
+                            let dot = sphere(in:node,displayed[id]!+offset,radius:0.00145,color:.systemPink,text:"",glow:true,hit:false)
+                            orbit.append((id,dot,offset))
+                        }
+                    }
+                }
                 if resonance {
                     let axis = simd_normalize(end-a)
                     let side = simd_normalize(simd_cross(axis,abs(axis.z) < 0.9 ? V3(0,0,1) : V3(0,1,0))) * 0.006
@@ -843,6 +915,7 @@ extension LabScene {
             let contacts = Entity()
             contacts.name = "hydrogenContacts"
             rig.addChild(contacts)
+            contactMarks = contacts
             for (i,s) in g.sites where s.element == "H" {
                 guard let donor = g.neighbors(i).first, ["O","N","F"].contains(g.sites[donor]!.element) else { continue }
                 let h = world[i]!, direction = simd_normalize(h-world[donor]!)
@@ -1042,7 +1115,7 @@ extension LabScene: UIGestureRecognizerDelegate {
     }
     @objc private func twist(_ gesture:UIRotationGestureRecognizer) {
         guard let lab,anchor != nil,lab.active,lab.phase != .tracing,motion?.phase != .dragging else { return }
-        if lab.mode != .sandbox {
+        if !lab.editing {
             yaw -= Float(gesture.rotation)
             gesture.rotation = 0
             transform()
@@ -1062,7 +1135,7 @@ extension LabScene: UIGestureRecognizerDelegate {
         spin(original,ids,q,end:end)
     }
     @objc private func doubleTap(_ gesture:UITapGestureRecognizer) {
-        guard let lab,let view,lab.mode == .sandbox,lab.active,lab.tool == .free else { return }
+        guard let lab,let view,lab.editing,lab.active,lab.tool == .free else { return }
         let p = gesture.location(in:view)
         guard let i = hit(p) ?? hitBond(p,lab.bench) else { return }
         let ids = lab.bench.fragment(i)
@@ -1075,7 +1148,7 @@ extension LabScene: UIGestureRecognizerDelegate {
         lab.recenter(on:ids)
     }
     @objc private func hold(_ gesture:UILongPressGestureRecognizer) {
-        guard let lab,let view,lab.mode == .sandbox,lab.active,lab.tool == .free,anchor != nil else { return }
+        guard let lab,let view,lab.editing,lab.active,lab.tool == .free,anchor != nil else { return }
         let p = gesture.location(in:view)
         switch gesture.state {
         case .began:
@@ -1083,6 +1156,7 @@ extension LabScene: UIGestureRecognizerDelegate {
             startPoint = p
             holdAtom = hit(p) ?? hitBond(p,lab.bench)
             guard let i = holdAtom else {
+                guard !lab.solving else { return }
                 lab.showElements = true
                 lab.senses.play(.pickup)
                 return
@@ -1135,7 +1209,7 @@ extension LabScene {
     // Move the existing objects and their shadows together. Refresh contacts on release.
     private func slide(_ ids:[Int],by delta:V3,ar:Bool) {
         let offset = (ar ? V3(delta.x,0,-delta.y) : delta)*unit
-        rig.findEntity(named:"hydrogenContacts")?.isEnabled = false
+        contactMarks?.isEnabled = false
         let active = Set(ids.compactMap{nodes[$0]}.map{ObjectIdentifier($0)})
         for c in clusters where active.contains(ObjectIdentifier(c.node)) {
             c.node.scale = .one
@@ -1291,7 +1365,7 @@ extension LabScene {
                 }
                 text = name(physics.edge.a) + "  +  " + name(physics.edge.b)
                 switch physics.electronPath {
-                case .share: text += "\nOne electron each"
+                case .share: text += "\n" + (physics.energy.map { "Costs ≈ \($0) kJ/mol  ·  " } ?? "") + "One electron each"
                 case .fixed,.moving: text += "\nOne side keeps both electrons"
                 case nil: break
                 }
@@ -1334,7 +1408,7 @@ extension LabScene {
             if let v = displayed[i] { node.position = v+offset }
         }
         for mark in resonanceMarks { mark.isEnabled = false }
-        rig.findEntity(named:"hydrogenContacts")?.isEnabled = false
+        contactMarks?.isEnabled = false
         var n = 0
         if lab.layers.hydrogen {
             for c in m.contacts where c.attraction != nil {
@@ -1538,10 +1612,11 @@ extension LabScene {
             let v = (p*unit-node.position)/node.scale
             local[i] = v
             ball.position = v
-            if let sh = shadesByID[i],let site = lab.bench.sites[i] {
+            if let sh = shadesByID[i],let site = (reactionTable?.before.sites[i] ?? lab.bench.sites[i]) {
                 let gap = max(0,p.y-site.atom.radius)
                 let bucket = min(6,Int(gap/(0.6*site.atom.radius)))
-                sh.position = [p.x*unit,0.00045,p.z*unit]
+                let projected = rig.orientation.act(p*unit)
+                sh.position = [projected.x,0.00045,projected.z]
                 sh.isEnabled = bucket < 6 && looseID != i
                 let size = (3.9*site.atom.radius+0.56*gap)*unit
                 sh.scale = [size,1,size]
@@ -1558,7 +1633,7 @@ extension LabScene {
             if let a = local[link.a],let b = local[link.b] { align(rods,a,b) }
         }
         for mark in resonanceMarks { mark.isEnabled = final }
-        rig.findEntity(named:"hydrogenContacts")?.isEnabled = final
+        contactMarks?.isEnabled = final
     }
     private func impact(_ bond:Bond) {
         guard let lab,let a = balls[bond.a],let b = balls[bond.b],let flare = effects else { return }
@@ -1607,7 +1682,7 @@ extension LabScene {
     // cylinder entities when the graph acquires a new edge.
     func commitAssembly(_ bond:Bond,energy:Int?,fresh bonds:[Bond]) {
         impactEnergy = energy
-        guard let lab,lab.mode == .sandbox,anchor != nil else { render(); return }
+        guard let lab,lab.editing,anchor != nil else { render(); return }
         let graph = lab.bench
         var from = currentPose()
         recycledAtoms = balls
@@ -1656,8 +1731,9 @@ extension LabScene {
         applyAssembly(from)
     }
     func previewAtom(_ e:String,at p:CGPoint,existing:Int? = nil) {
-        guard let lab,let view,lab.mode == .sandbox,lab.active,lab.tool.places,anchor != nil,
+        guard let lab,let view,lab.editing,lab.active,lab.tool.places,anchor != nil,
               view.bounds.contains(p) else { cancelAtom(); return }
+        guard existing != nil || lab.canTake(e) else { cancelAtom(); return }
         if heldName != e || looseID != existing || lab.order != heldOrder {
             takeOver()
             clearHold()
@@ -1714,6 +1790,8 @@ extension LabScene {
         let candidate = full ? nil : match.target
         let changed = lock != candidate
         if changed {
+            // Catch and let go smoothly instead of lunging.
+            f.age = min(f.age,0.02)
             lock = candidate
             staged = nil
             f.slot = nil
@@ -1802,7 +1880,7 @@ extension LabScene {
             else {
                 // Ease into the hand on pickup, then track the finger closely.
                 f.age += dt
-                f.cursor.follow(aim,dt:dt,frequency:min(lock == nil && lockedOut == nil ? 108 : 49,24+f.age*620))
+                f.cursor.follow(aim,dt:dt,frequency:lock == nil && lockedOut == nil ? min(108,24+f.age*620) : min(49,15+f.age*190))
             }
             if lab.isAR { f.cursor.value.y = max(f.cursor.value.y,f.shellRadius) }
             held.position = f.cursor.value*unit
@@ -1838,7 +1916,8 @@ extension LabScene {
 
     func releaseAtom(_ e:String,at p:CGPoint,existing:Int? = nil) {
         guard let lab,let view,view.bounds.contains(p),lab.active,
-              lab.mode == .sandbox,lab.tool.places else { cancelAtom(); return }
+              lab.editing,lab.tool.places else { cancelAtom(); return }
+        guard existing != nil || lab.canTake(e) else { cancelAtom(); return }
         previewAtom(e,at:p,existing:existing)
         aim(e,at:p,existing:existing,now:CACurrentMediaTime())
         lab.showElements = false
@@ -1869,6 +1948,66 @@ extension LabScene {
         if !UIAccessibility.isReduceMotionEnabled {
             startLive(from)
             if let live { applyAssembly(grounded(live.positions)) }
+        }
+    }
+}
+
+extension LabScene {
+    /// Mark a solved structure once the last bond has landed. The frame loop
+    /// keeps the time, so leaving the puzzle or undoing cancels it.
+    func celebrate(full:Bool,after delay:Double = 0.62) {
+        guard let lab else { return }
+        party = (CACurrentMediaTime()+delay,full,lab.place)
+    }
+    private func stepParty(_ now:Double) {
+        guard let due = party,now >= due.time else { return }
+        party = nil
+        guard let lab,lab.place == due.round,lab.solvedNow,
+              let first = displayed.keys.min(),let node = nodes[first] else { return }
+        live?.bloom(due.full ? 1 : 0.5)
+        activeCluster = node
+        flashOrigin = displayed.values.reduce(V3.zero,+)/Float(displayed.count)
+        flashStarted = now
+        effects?.start(profile:BurstProfile(due.full ? 745 : 467))
+        lab.senses.play(due.full ? .win : .latch)
+    }
+    func fit(_ graph: Bench, within reach: Float = 5) {
+        let radius = graph.sites.values.map { simd_length($0.p)+$0.atom.radius }.max() ?? 1
+        zoom = min(1,reach/max(1,radius))
+        transform()
+    }
+
+    func collide(_ trial: Trial) {
+        guard let lab, anchor != nil else { lab?.phase = .question; return }
+        let animation = Collision(trial,ar:lab.isAR)
+        collisionStart = CACurrentMediaTime()
+        collision = animation
+    }
+
+    private func animateCollision(_ motion: Collision, _ now: Double) {
+        guard let lab, lab.experimenting, lab.phase == .tracing else { collision = nil; return }
+        let reduced = UIAccessibility.isReduceMotionEnabled
+        let progress = reduced ? 1 : Float((now-collisionStart)/(motion.blocked == nil ? 1.65 : 0.85))
+        if progress < 1 {
+            applyAssembly(motion.frame(progress))
+            if motion.blocked == nil && progress > 0.4 {
+                for (bond,rods) in movingLinks where motion.table.participants.contains(bond.a) {
+                    for rod in rods { rod.isEnabled = false }
+                }
+            }
+            return
+        }
+        collision = nil
+        lab.phase = motion.blocked == nil ? .products : .question
+        render()
+        if let text = motion.blocked {
+            lab.senses.play(.rebound(0.5))
+            lab.say(text,seconds:3)
+        } else {
+            lab.senses.play(.tick)
+            if let i = lab.tracked, let from = motion.table.sources[i], let to = motion.table.destinations[i] {
+                lab.say(motion.table.before.sites[i]!.atom.title + " · " + from + " → " + to)
+            }
         }
     }
 }

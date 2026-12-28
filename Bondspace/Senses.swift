@@ -9,7 +9,7 @@ import UIKit
 @MainActor
 final class Senses {
     enum Cue {
-        case pickup, latch, site, place, reject, tick
+        case pickup, latch, site, place, reject, tick, win
         case bond(order:Int,energy:Int)
         case rupture(energy:Int)
         case rebound(Double)
@@ -39,7 +39,7 @@ final class Senses {
 
     /// Build the sounds and wake the haptic engine before the first touch.
     func warm() {
-        if sound { _ = startAudio() }
+        if sound { openSession() }
         if haptics { _ = startHaptics() }
     }
 
@@ -51,6 +51,9 @@ final class Senses {
         case .latch: tap([(0,0.62,0.35)])
         case .site: tap([(0,0.34,0.72)])
         case .tick: tap([(0,0.28,0.5)])
+        case .win:
+            tap([(0,0.5,0.5),(0.10,0.7,0.5),(0.20,1,0.45)],tail:(0.32,0.4))
+            emit(.win,0.8)
         case .place:
             tap([(0,0.35,0.3)])
             emit(.place,0.5)
@@ -60,15 +63,15 @@ final class Senses {
         case .bond(let order,let energy):
             let gain = Float(min(1,max(0,Double(energy)/850)))
             switch order {
-            case 3...: tap([(0,1,0.22),(0.055,0.6,0.15)],tail:(0.34,0.55))
-            case 2: tap([(0,0.84+0.12*gain,0.36)],tail:(0.13,0.42))
-            default: tap([(0,0.56+0.22*gain,0.52)])
+            case 3...: tap([(0,Feel.form(3,energy),0.22),(0.055,0.6,0.15)],tail:(0.36,0.55))
+            case 2: tap([(0,Feel.form(2,energy),0.36)],tail:(0.20,0.46))
+            default: tap([(0,Feel.form(1,energy),0.46)],tail:(0.12,0.36))
             }
-            emit(.bond(order),0.55+0.4*gain)
+            emit(.bond(order),0.65+0.35*gain)
         case .rupture(let energy):
-            let gain = Float(min(1,max(0,Double(energy)/850)))
-            tap([(0,1,0.95),(0.05,0.32+0.3*gain,0.2)])
-            emit(.rupture,0.7+0.3*gain)
+            // The bond lets go, then the feeling drains out of the hand.
+            tap([(0,Feel.rupture(energy),0.8)],tail:(0.42,0.26))
+            emit(.rupture,0.6)
         case .rebound(let level):
             tap([(0,Float(0.2+0.4*min(1,max(0,level))),0.15)])
         }
@@ -117,6 +120,7 @@ final class Senses {
         if engine == nil {
             guard let made = try? CHHapticEngine() else { return nil }
             made.playsHapticsOnly = true
+            made.isAutoShutdownEnabled = true
             made.stoppedHandler = Self.onMain(self) { $0.buzz = nil; $0.running = false }
             made.resetHandler = Self.onReset(self) { $0.buzz = nil; $0.running = false }
             engine = made
@@ -154,10 +158,31 @@ final class Senses {
     }
 
     // MARK: Audio
+    private enum Session { case closed,opening,open }
+    private var session = Session.closed
+    private var lastSound:Double = 0
+    // Activating the session can block, so it never runs on the main thread.
+    private func openSession() {
+        guard session == .closed else { return }
+        session = .opening
+        Task { [weak self] in
+            let ready = await Task.detached(priority:.userInitiated) { activateAudioSession() }.value
+            guard let self else { return }
+            self.session = ready ? .open : .closed
+            if ready && self.sound { _ = self.startAudio() }
+        }
+    }
+    /// The engine renders silence for as long as it runs. Stop it when nobody
+    /// has made a sound for a while. The next sound starts it again.
+    func doze(_ now:Double) {
+        guard now-lastSound > 12,let audio,audio.isRunning else { return }
+        hum.set(level:0,pitch:hum.pitch)
+        audio.pause()
+    }
     private func startAudio() -> Bool {
+        guard session == .open else { openSession(); return false }
+        lastSound = CACurrentMediaTime()
         if audio == nil {
-            let session = AVAudioSession.sharedInstance()
-            try? session.setCategory(.ambient,mode:.default,options:[.mixWithOthers])
             guard let format = AVAudioFormat(standardFormatWithSampleRate:44100,channels:1) else { return false }
             let graph = AVAudioEngine()
             for _ in 0..<4 {
@@ -181,9 +206,8 @@ final class Senses {
         }
         guard let audio else { return false }
         if !audio.isRunning {
-            try? AVAudioSession.sharedInstance().setActive(true)
             audio.prepare()
-            do { try audio.start() } catch { return false }
+            do { try audio.start() } catch { session = .closed; return false }
         }
         return true
     }
@@ -195,6 +219,15 @@ final class Senses {
         node.scheduleBuffer(buffer,at:nil,options:.interrupts,completionHandler:nil)
         node.play()
     }
+}
+
+private func activateAudioSession() -> Bool {
+    let session = AVAudioSession.sharedInstance()
+    do {
+        try session.setCategory(.ambient,mode:.default,options:[.mixWithOthers])
+        try session.setActive(true)
+        return true
+    } catch { return false }
 }
 
 /// Values shared with the audio thread. Each is a single aligned word and a

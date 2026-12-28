@@ -11,12 +11,12 @@ struct Atom: Decodable {
 struct Bond: Decodable {
     let a, b, order: Int
     func key(_ m: Structure) -> String {
-        m.atoms[a].e + (order == 2 ? "=" : "–") + m.atoms[b].e
+        m.atoms[a].e + symbol + m.atoms[b].e
     }
-    // Representative gas-phase bond energies (kJ/mol), only for the guided targets.
+    // Representative gas-phase bond energies (kJ/mol), only for common pairs.
     // These are neither a formation enthalpy nor a reaction pathway.
     func energy(_ m: Structure) -> Int? {
-        ["C–C":347, "C=C":614, "C–O":358, "C=O":745, "C–H":413, "O–H":467][key(m)]
+        Self.mean(m.atoms[a].e,m.atoms[b].e,symbol)
     }
 }
 
@@ -108,7 +108,10 @@ extension Bond {
     var symbol:String { ["","–","=","≡"][order] }
     func reference(_ graph:Bench) -> Int? {
         guard let x = graph.sites[a], let y = graph.sites[b] else { return nil }
-        let key = [x.element,y.element].sorted().joined(separator:symbol)
+        return Self.mean(x.element,y.element,symbol)
+    }
+    static func mean(_ x:String,_ y:String,_ symbol:String) -> Int? {
+        let key = [x,y].sorted().joined(separator:symbol)
         return ["C–C":347,"C=C":614,"C≡C":839,"C–O":358,"C=O":745,"C–H":413,
                 "H–O":467,"H–H":436,"N–N":163,"N=N":418,"N≡N":945,"O–O":146,"O=O":498,
                 "C–N":305,"C=N":615,"C≡N":891,"H–N":391,"C–F":485,"C–Cl":339,"C–Br":276,
@@ -362,37 +365,13 @@ extension Bench {
         if let group = groupName(ids) { return group + " · 1 open" }
         if open > 0 { return "\(open) open bond" + (open == 1 ? "" : "s") }
         let f = formula(ids)
-        let names = ["CH₄":"Methane","C₂H₆":"Ethane","C₂H₄":"Ethene","C₂H₂":"Ethyne",
-                     "H₂O":"Water","H₃N":"Ammonia","CH₄O":"Methanol","CO₂":"Carbon dioxide",
-                     "O₂":"Oxygen","N₂":"Nitrogen","H₂":"Hydrogen","H₂O₂":"Hydrogen peroxide",
-                     "C₃H₈":"Propane","CH₂O":"Methanal"]
-        if f == "C₂H₆O", let o = ids.first(where:{sites[$0]!.element == "O"}) {
-            return neighbors(o).contains{sites[$0]!.element == "H"} ? "Ethanol" : "Dimethyl ether"
+        for compound in Compound.library where compound.formula == f {
+            if matches(ids, compound.model) { return compound.name }
         }
-        if let name = names[f] { return name }
-        func linked(_ i:Int,_ e:String,_ n:Int = 1) -> [Int] {
-            neighbors(i).filter{sites[$0]?.element == e && edge(i,$0)?.order == n}
-        }
-        let carbons = ids.filter{sites[$0]?.element == "C"}
-        if f == "C₃H₆O" && carbons.contains(where:{linked($0,"O",2).count == 1 && linked($0,"C").count == 2}) { return "Acetone" }
-        if f == "C₃H₈O₃" && carbons.allSatisfy({linked($0,"O").contains(where:{!linked($0,"H").isEmpty})}) { return "Glycerol" }
-        if f == "C₄H₈O₂", let acyl = carbons.first(where:{!linked($0,"O",2).isEmpty}),
-           let methyl = linked(acyl,"C").first, linked(methyl,"H").count == 3,
-           let oxygen = linked(acyl,"O").first, linked(oxygen,"C").count == 2 { return "Ethyl acetate" }
-        // Match the small bundled library by local connectivity, including bond order.
-        func signature(_ g:Bench,_ list:[Int]) -> [String] {
-            func key(_ i:Int,_ depth:Int) -> String {
-                let e = g.sites[i]!.element
-                if depth == 0 { return e }
-                return e+"("+g.neighbors(i).map{g.edge(i,$0)!.symbol+key($0,depth-1)}.sorted().joined()+")"
-            }
-            return list.map{key($0,2)}.sorted()
-        }
-        let sig = signature(self,ids)
         for m in catalog where m.atoms.count == ids.count {
             var ref = Bench()
             _ = ref.addModel(m,at:.zero)
-            if ref.formula(ref.focus) != f || signature(ref,ref.focus) != sig { continue }
+            if ref.formula(ref.focus) != f || !matches(ids,ref) { continue }
             if m.id == 7 || m.id == 8, let b = edges.first(where:{$0.order == 2 && ids.contains($0.a)}) {
                 let axis = simd_normalize(sites[b.b]!.p-sites[b.a]!.p)
                 func side(_ i:Int) -> Point3 {
@@ -513,7 +492,11 @@ struct Insight {
     var combination:String?
     var completion:String?
     var families:[Family] { Family.allCases.filter{counts[$0] != nil} }
-    mutating func add(_ f:Family) { counts[f,default:0] += 1 }
+    var members = [Family:Set<Int>]()
+    mutating func add(_ f:Family, _ ids:[Int]) {
+        counts[f,default:0] += 1
+        members[f,default:[]].formUnion(ids)
+    }
 }
 
 extension Bench {
@@ -536,25 +519,26 @@ extension Bench {
             switch s.element {
             case "C":
                 if carbonyl(i) {
+                    let base = [i] + attached(i,"O",2)
                     let o = attached(i,"O")
-                    if o.contains(where:{sites[$0]!.negative}) && !c.isEmpty { report.add(.carboxylate) }
-                    else if o.contains(where:{!attached($0,"H").isEmpty}) && (!c.isEmpty || !h.isEmpty) { report.add(.acid) }
-                    else if o.contains(where:{attached($0,"C").contains(where:{$0 != i && !carbonyl($0)})}) && (!c.isEmpty || !h.isEmpty) { report.add(.ester) }
-                    else if !attached(i,"N").isEmpty && (!c.isEmpty || !h.isEmpty) { report.add(.amide) }
-                    else if !h.isEmpty && c.count+h.count == 2 { report.add(.aldehyde) }
-                    else if c.count == 2 { report.add(.ketone) }
+                    if o.contains(where:{sites[$0]!.negative}) && !c.isEmpty { report.add(.carboxylate, base + o) }
+                    else if o.contains(where:{!attached($0,"H").isEmpty}) && (!c.isEmpty || !h.isEmpty) { report.add(.acid, base + o + o.flatMap { attached($0,"H") }) }
+                    else if o.contains(where:{attached($0,"C").contains(where:{$0 != i && !carbonyl($0)})}) && (!c.isEmpty || !h.isEmpty) { report.add(.ester, base + o + o.flatMap { attached($0,"C") }) }
+                    else if !attached(i,"N").isEmpty && (!c.isEmpty || !h.isEmpty) { report.add(.amide, base + attached(i,"N")) }
+                    else if !h.isEmpty && c.count+h.count == 2 { report.add(.aldehyde, base + h) }
+                    else if c.count == 2 { report.add(.ketone, base + c) }
                 }
-                for j in attached(i,"C",2) where j > i { report.add(.alkene) }
-                for j in attached(i,"C",3) where j > i { report.add(.alkyne) }
-                if !attached(i,"N",3).isEmpty { report.add(.nitrile) }
+                for j in attached(i,"C",2) where j > i { report.add(.alkene, [i,j]) }
+                for j in attached(i,"C",3) where j > i { report.add(.alkyne, [i,j]) }
+                if !attached(i,"N",3).isEmpty { report.add(.nitrile, [i] + attached(i,"N",3)) }
             case "O":
-                if c.count == 1 && !h.isEmpty && saturatedCarbon(c[0]) { report.add(.alcohol) }
-                if c.count == 2 && !c.contains(where:carbonyl) { report.add(.ether) }
+                if c.count == 1 && !h.isEmpty && saturatedCarbon(c[0]) { report.add(.alcohol, [i] + c + h) }
+                if c.count == 2 && !c.contains(where:carbonyl) { report.add(.ether, [i] + c) }
             case "N":
-                if !c.isEmpty && c.count+h.count == 3 && !c.contains(where:carbonyl) { report.add(.amine) }
+                if !c.isEmpty && c.count+h.count == 3 && !c.contains(where:carbonyl) { report.add(.amine, [i] + c + h) }
             case "S":
-                if !c.isEmpty && !h.isEmpty { report.add(.thiol) }
-            case "Cl","Br","F","I": if !c.isEmpty { report.add(.halide) }
+                if !c.isEmpty && !h.isEmpty { report.add(.thiol, [i] + c + h) }
+            case "Cl","Br","F","I": if !c.isEmpty { report.add(.halide, [i] + c) }
             default: break
             }
         }
@@ -580,6 +564,11 @@ extension Bench {
         }
         let name = label(ids,catalog)
         let known = [
+            "Isopropyl alcohol":"This secondary alcohol is a solvent in cleaning products. Its OH group sits on the middle carbon.",
+            "1-Propanol":"A solvent in printing inks. Its OH group sits on an end carbon.",
+            "Butane":"Straight-chain butane is a fuel in portable stoves.",
+            "Isobutane":"This branched isomer is a refrigerant in some household refrigerators.",
+            "Ammonia":"Ammonia is used to make nitrogen fertilizers.",
             "Ethanol":"Ethanol is a solvent in fragrances. Its hydroxyl group interacts with water, while the carbon end helps it dissolve many scent molecules.",
             "Dimethyl ether":"Dimethyl ether is used as an aerosol propellant. It has the same formula as ethanol, but its oxygen sits between two carbons.",
             "Water":"Water is a solvent for many salts. Its polar molecules surround the separated ions.",
@@ -599,6 +588,7 @@ extension Bench {
             if model.id == 4 {
                 // The simple conjugated-ring matcher cannot classify this fused system.
                 report.counts = [:]
+                report.members = [:]
                 report.combination = "Caffeine contains conjugated rings. The simple pattern matcher skips this ring system."
             }
             if report.use == nil && ![7,8].contains(model.id) { report.use = model.fact }
@@ -933,6 +923,14 @@ final class PullDynamics {
         if time < 0.05 { advance(0.055) }
         age = 0
         guard progress >= 1 else { phase = .returning; return nil }
+        // The model is drawn resting on the table even if the pull lifted it.
+        // Keep the drawn height, so nothing hops when the pieces separate.
+        if ar {
+            for part in components {
+                let bottom = part.map{pos[$0]!.y-radius[$0]!}.min() ?? 0
+                for i in part { pos[i]!.y -= bottom }
+            }
+        }
         phase = .broken
         var result = source
         result.split(edge,by:.zero)
@@ -1110,11 +1108,15 @@ struct BondArrival {
         start = from
         end = PullDynamics.world(graph,ar:ar)
         newID = bond?.b
+        let last = end
+        let travel = from.reduce(Float.zero) { far,item in max(far,last[item.key].map{simd_distance($0,item.value)} ?? 0) }
+        duration = bond == nil ? 0.46 : min(0.46,max(0.15,0.15+0.09*(travel-1)))
         floorGroups = ar ? graph.parts : []
         radii = graph.sites.mapValues{$0.atom.radius}
     }
     /// A new bond accelerates into place, then the live body takes over.
-    var duration:Float { newID == nil ? 0.46 : 0.15 }
+    /// Pieces that start far apart get longer, so the move stays readable.
+    let duration:Float
     func frame(_ t:Float) -> [Int:Point3] {
         if t <= 0 { return start }
         if t >= duration { return end }

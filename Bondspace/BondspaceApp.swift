@@ -51,23 +51,35 @@ struct LabView: View {
                         .shadow(radius:2).allowsHitTesting(false)
                 }
                 VStack(spacing:9) {
-                    topBar
+                    if lab.mode == .puzzles { PuzzleHeader(lab:lab) }
+                    else if lab.mode == .story { StoryHeader(lab:lab) }
+                    else if lab.mode == .counter { ShopHeader(lab:lab) }
+                    else { topBar }
                     Spacer(minLength:0)
                     message
+                    if lab.mode == .puzzles && lab.active { PuzzleBar(lab:lab) }
+                    if lab.mode == .story && lab.active { StoryBar(lab:lab) }
+                    if lab.mode == .counter && lab.active { ShopBar(lab:lab) }
                     if floating { HandsBar(lab:lab) }
                 }.padding(.horizontal,12).padding(.top,4).padding(.bottom,8)
+                if lab.mode == .story, let page = lab.tale.page { ComicPage(lab:lab,page:page) }
+                if lab.mode == .counter && lab.covered { ShopScreen(lab:lab) }
             }.frame(maxWidth:.infinity,maxHeight:.infinity)
             VStack(spacing:10) {
-                if !lab.active {
+                if lab.covered { EmptyView() }
+                else if !lab.active {
                     Button { lab.scene.place() } label: {
                         Label(lab.ready ? "Place on table" : "Looking for a surface",systemImage:"viewfinder")
                     }.buttonStyle(MainButton()).disabled(!lab.ready).opacity(lab.ready ? 1 : 0.55)
                 } else {
                     switch lab.mode {
+                    case .puzzles,.story,.counter: EmptyView()
                     case .sandbox: if lab.tool != .free { BenchBar(lab:lab) }
                     case .explore: explore
                     case .build: build
-                    case .react: reaction
+                    case .react:
+                        ReactionControls(lab:lab)
+                        if lab.carbonQuiz { reaction }
                     }
                 }
                 tabs
@@ -82,19 +94,25 @@ struct LabView: View {
             lab.showElements = false
             lab.chosen = nil
         }
+        .sheet(isPresented:$lab.pickingRound) { PuzzlePicker(lab:lab) }
         .sheet(item:$lab.panel) { panel in
             DetailSheet(lab:lab,panel:panel)
         }
+    }
+
+    private var reactionTitle: String {
+        if lab.carbonQuiz { return lab.phase == .products ? "Carbon dioxide" : "Follow the carbon" }
+        return lab.trial.recipe.energy < 0 ? "Exothermic" : "Endothermic"
     }
 
     private var topBar: some View {
         HStack(alignment:.top,spacing:8) {
             Button { lab.panel = .info } label: {
                 VStack(alignment:.leading,spacing:2) {
-                    Text(lab.mode == .sandbox ? lab.benchSubtitle : lab.mode == .react ? "VINEGAR + BAKING SODA" : lab.mode == .build ? "GUIDED BUILD" : molecule.source.uppercased())
+                    Text(lab.mode == .sandbox ? lab.benchSubtitle : lab.mode == .react ? (lab.carbonQuiz ? "VINEGAR + BAKING SODA" : "REACTION LAB") : lab.mode == .build ? "GUIDED BUILD" : molecule.source.uppercased())
                         .tracking(0.9).font(.caption2.bold()).foregroundStyle(Color.indigoBlue)
                     HStack(spacing:6) {
-                        Text(lab.mode == .sandbox ? lab.benchTitle : lab.mode == .react ? (lab.phase == .products ? "Carbon dioxide" : "Follow the carbon") : molecule.name)
+                        Text(lab.mode == .sandbox ? lab.benchTitle : lab.mode == .react ? reactionTitle : molecule.name)
                             .font(.headline).lineLimit(1).minimumScaleFactor(0.7)
                         Image(systemName:"info.circle").font(.footnote)
                     }
@@ -135,12 +153,13 @@ struct LabView: View {
     }
 
     @ViewBuilder private var message: some View {
-        if let stretch = lab.tension, lab.mode == .sandbox {
+        if let stretch = lab.tension, lab.editing {
             PullPlot(tension:stretch).allowsHitTesting(false)
         } else {
             let text = !lab.notice.isEmpty ? lab.notice
                 : !lab.active ? (lab.ready ? "Table found · Tap to place" : "Move slowly over a well-lit table")
                 : lab.mode == .sandbox ? lab.hint
+                : lab.experimenting && lab.phase == .question ? "Tap an atom to follow it"
                 : lab.mode == .explore ? "Drag to rotate · Pinch to zoom · Tap an atom" : ""
             if !text.isEmpty {
                 Text(text).font(.caption.weight(.semibold)).multilineTextAlignment(.center)
@@ -152,10 +171,10 @@ struct LabView: View {
 
     private var tabs: some View {
         HStack(spacing:4) {
-            ForEach(Mode.allCases,id:\.self) { option in
-                let selected = option == lab.mode
-                Button { if !selected { lab.choose(option) } } label: {
-                    VStack(spacing:2) { Image(systemName:option.icon).font(.callout); Text(option.rawValue).font(.caption2.bold()) }
+            ForEach(Mode.tabs,id:\.self) { option in
+                let selected = option == lab.mode || (option == .story && lab.mode == .counter)
+                Button { if !selected { lab.choose(option == .story ? lab.lastGame : option) } } label: {
+                    VStack(spacing:2) { Image(systemName:option.icon).font(.callout); Text(option.title).font(.caption2.bold()) }
                         .lineLimit(1).minimumScaleFactor(0.72)
                         .frame(maxWidth:.infinity,minHeight:44)
                         .foregroundStyle(selected ? Color.indigoBlue : Color.secondary)
@@ -195,13 +214,13 @@ struct LabView: View {
     var build: some View {
         VStack(spacing:10) {
             HStack {
-                Button { lab.panel = .models } label: { Label("Change target",systemImage:"cube") }
+                Button { lab.panel = .notebook } label: { Label("Type a molecule",systemImage:"magnifyingglass") }
                 Spacer()
                 Text("\(lab.count) / \(molecule.atoms.count) atoms").monospacedDigit()
             }.font(.subheadline.weight(.semibold))
             ProgressView(value:Double(lab.count),total:Double(molecule.atoms.count))
             if let next = lab.next {
-                Text("Tap the cyan atom to form a \(next.key(molecule)) bond.").font(.subheadline)
+                Text("Step \(lab.count). " + molecule.step(next.b)).font(.subheadline)
             } else {
                 Text("Complete · \(molecule.formula)").font(.subheadline.bold())
             }
@@ -211,7 +230,8 @@ struct LabView: View {
                 if lab.next != nil {
                     Button("Add " + molecule.atoms[lab.count].title.lowercased(),action:lab.addAtom).buttonStyle(MainButton())
                 } else {
-                    Button("Start over") { lab.choose(.build,lab.id) }.buttonStyle(MainButton())
+                    Button { lab.restartBuild() } label: { Image(systemName:"arrow.counterclockwise").frame(width:45,height:45) }.accessibilityLabel("Start over")
+                    Button("Play with it in Sandbox",action:lab.keepBuild).buttonStyle(MainButton())
                 }
             }
         }
@@ -249,15 +269,31 @@ struct DetailSheet: View {
     @ObservedObject var lab: Lab
     let panel: Panel
     @Environment(\.dismiss) private var dismiss
+    private var title: String {
+        switch panel {
+        case .balance: return "Balance the equation"
+        case .conditions: return "Reaction conditions"
+        case .bench: return "Workbench"
+        case .models: return "Molecules"
+        case .notebook: return "Notebook"
+        case .scan: return "Scan label"
+        case .info: return lab.mode == .sandbox ? "Molecule notes" : "Lab notes"
+        }
+    }
 
     var body: some View {
         NavigationStack {
             List {
                 switch panel {
+                case .balance:
+                    BalancePanel(lab:lab)
+                case .conditions:
+                    ConditionsPanel(lab:lab)
                 case .bench:
                     BenchSettings(lab:lab)
                 case .info:
                     if lab.mode == .sandbox {
+                        StructureNotes(lab:lab)
                         if lab.tool == .free || lab.tool == .pull {
                             Section("Stretching a bond") {
                                 Text("Hold an atom until you feel a tap, then pull it away from its neighbor. Let go early and it springs back. Keep pulling and the bond snaps while you are still holding it. Undo restores the original molecule.")
@@ -266,7 +302,6 @@ struct DetailSheet: View {
                                 Text("This slowed spring model uses relative atomic masses and approximate stiffness. It does not predict cleavage products, rates or charges. The graph shows a reference energy scale against normalized pull distance.")
                             }
                         }
-                        StructureNotes(lab:lab)
                         Section("Sandbox") {
                             Text("Drag an atom from the tray toward the molecule. Steer it toward a dashed circle to choose a bond direction, then release. Return to the tray to cancel. A full atom pushes it away.")
                             Text("Drag a molecule to move it. Swipe empty space or twist with two fingers to turn it, and pinch to resize. Turning never uses an undo step. Tap twice to center a molecule. Hold empty space for more elements.")
@@ -277,6 +312,8 @@ struct DetailSheet: View {
                             Text("This sketcher uses common valences and approximate shapes. Unsatisfied valences are open sites. Names cover selected small molecules. A valid sketch does not establish stability or predict a reaction.")
                             Text("Bond bursts and haptics compare approximate average bond energies. They do not measure heat or predict the energy of a specific reaction. Changing C–C to C=C counts only the difference between the two averages, about 267 kJ/mol.")
                         }
+                    } else if lab.experimenting {
+                        ReactionNotes(trial:lab.trial)
                     } else if lab.mode == .react {
                         Section("Net ionic equation") {
                             Text("CH₃COOH + HCO₃⁻ → CH₃COO⁻ + H₂O + CO₂").font(.headline)
@@ -293,6 +330,7 @@ struct DetailSheet: View {
                     Section("Spatial controls") {
                         Text("Start AR, find a horizontal surface and tap to place. Walk around the model, drag to spin or pinch to resize. Use the viewfinder to move it to another surface.")
                     }
+                case .notebook: NotebookPanel(lab:lab)
                 case .models:
                     let choices = lab.mode == .build ? Structure.builds : Array(0...8)
                     ForEach(choices,id:\.self) { i in
@@ -323,10 +361,13 @@ struct DetailSheet: View {
                     }
                 }
             }
-            .navigationTitle(panel == .info && lab.mode == .sandbox ? "Molecule notes" : panel == .bench ? "Workbench" : panel == .scan ? "Scan label" : panel == .models ? "Molecules" : "Lab notes")
+            .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement:.confirmationAction) { Button("Done") { dismiss() } } }
-        }.presentationDetents([.medium,.large])
+        }.presentationDetents(panel == .conditions || panel == .balance ? [.large] : [.medium,.large])
+            .onDisappear {
+                if panel == .conditions && lab.experimenting { lab.scene.render() }
+            }
     }
 }
 
@@ -455,6 +496,20 @@ struct BenchSettings:View {
             Section("Set up the table · replaces current models") {
                 ForEach(0..<6,id:\.self) { i in
                     Button(["Finish ethanol","Compare cis and trans but-2-ene","Hydrogen bonds in water","Acetate resonance","Vinegar + bicarbonate","Empty workbench"][i]) { lab.demo(i) }
+                }
+            }
+            Section("Isomer lab · replaces current models") {
+                ForEach(["Ethanol","Acetone","1-Propanol","Butane","Acetic acid","Propanoic acid","Butanoic acid"],id:\.self) { name in
+                    Button(name) {
+                        if let record = Compound.named(name) {
+                            lab.panel = nil
+                            lab.chosen = nil
+                            lab.tool = .free
+                            lab.update(record.model)
+                            lab.scene.render(reset:true)
+                            lab.say("Tap the name to compare isomers")
+                        }
+                    }
                 }
             }
             Section("Touch and sound") {
@@ -632,8 +687,12 @@ struct AtomCard: View {
             if let (i,j) = lab.joinable {
                 Button("Join \(g.sites[i]!.element)–\(g.sites[j]!.element)") { lab.bind(i,j,order:1) }
                     .buttonStyle(.borderedProminent)
+            } else if lab.highlight != nil {
+                Button("Clear rings") { lab.showGroup(nil) }.buttonStyle(.bordered)
             } else if g.focus.contains(where:{g.free($0) > 0}) {
                 Button("Fill H",action:lab.fillHydrogen).buttonStyle(.borderedProminent)
+            } else {
+                Button("Discover") { lab.panel = .info }.buttonStyle(.borderedProminent)
             }
             Menu {
                 Button("Copy molecule",systemImage:"plus.square.on.square",action:lab.copyModel)
@@ -789,22 +848,22 @@ struct StructureNotes:View {
                 Text("Tap an atom, then reopen this panel for functional groups and everyday examples.")
             }
         } else {
-            Section(g.formula(ids)) {
-                Text(g.label(ids,lab.catalog)).font(.title2.bold())
-                if info.open > 0 {
-                    Text("This sketch has \(info.open) open valence units. Add atoms or use Fill H to complete it. The examples below describe only groups already present.")
-                    if let completion = info.completion {
-                        VStack(alignment:.leading,spacing:4) {
-                            Text("WITH FILL H").font(.caption2.bold()).tracking(1.2).foregroundStyle(Color.indigoBlue)
-                            Text(completion).font(.headline)
-                            Button("Complete with hydrogen") { lab.panel = nil; lab.fillHydrogen() }
-                                .buttonStyle(.borderedProminent).disabled(!lab.active)
-                        }.padding(.vertical,4)
+            DiscoveryPanel(lab:lab,info:info)
+            if info.open > 0 || info.use == nil {
+                Section("Structure notes") {
+                    if info.open > 0 {
+                        Text("This sketch has \(info.open) open valence units. Add atoms or use Fill H to complete it. The examples below describe only groups already present.")
+                        if let completion = info.completion {
+                            VStack(alignment:.leading,spacing:4) {
+                                Text("WITH FILL H").font(.caption2.bold()).tracking(1.2).foregroundStyle(Color.indigoBlue)
+                                Text(completion).font(.headline)
+                                Button("Complete with hydrogen") { lab.panel = nil; lab.fillHydrogen() }
+                                    .buttonStyle(.borderedProminent).disabled(!lab.active)
+                            }.padding(.vertical,4)
+                        }
+                    } else {
+                        Text("No verified use for this exact sketch is in the offline collection. Examples describe related structures.")
                     }
-                } else if let use = info.use {
-                    Text(use)
-                } else {
-                    Text("No verified use for this exact sketch is in the offline collection. Examples describe related structures.")
                 }
             }
             if let combo = info.combination {

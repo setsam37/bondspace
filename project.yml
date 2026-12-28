@@ -25,6 +25,9 @@ targets:
     settings:
       base:
         TARGETED_DEVICE_FAMILY: "1"
+      configs:
+        Debug:
+          SWIFT_OPTIMIZATION_LEVEL: "-O"
     sources:
       - Bondspace
 schemes:

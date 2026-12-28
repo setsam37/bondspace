@@ -112,6 +112,16 @@ final class LiveBody {
         vel[i] += impulse/mass[i]
         for k in parts[part[i]] where k != j { vel[k] -= axis*(1.3+1.5*s) }
     }
+    /// A solved puzzle swells outward once and rings back to rest.
+    func bloom(_ strength:Float) {
+        for list in parts where list.count > 1 {
+            let c = list.reduce(Point3.zero){$0+pos[$1]}/Float(list.count)
+            for i in list {
+                let d = pos[i]-c, n = simd_length(d)
+                if n > 0.05 { vel[i] += d/n*(15*strength) }
+            }
+        }
+    }
     func poke(_ id:Int,_ v:Point3) {
         if let i = index[id] { vel[i] += v }
     }
@@ -322,7 +332,7 @@ extension Timeline {
 // MARK: - Procedural sound
 // Short sounds are rendered once into sample arrays. No audio files ship.
 enum Tone:CaseIterable {
-    case pickup,single,double,triple,rupture,reject,place
+    case pickup,single,double,triple,rupture,reject,place,win
     var seconds:Double {
         switch self {
         case .pickup: return 0.09
@@ -330,8 +340,9 @@ enum Tone:CaseIterable {
         case .single: return 0.16
         case .double: return 0.28
         case .triple: return 0.70
-        case .rupture: return 0.24
+        case .rupture: return 0.46
         case .reject: return 0.26
+        case .win: return 0.95
         }
     }
     static func bond(_ order:Int) -> Tone { order >= 3 ? .triple : order == 2 ? .double : .single }
@@ -354,8 +365,15 @@ enum Tone:CaseIterable {
                 y = 0.46*sin(w*196)*exp(-6.5*t) + 0.24*sin(w*294)*exp(-7.5*t)
                 y += 0.15*sin(w*588)*exp(-11*t) + 0.30*hiss()*exp(-170*t)
             case .rupture:
+                // A small click, then a tone that sinks as the energy drains away.
                 last += 0.55*(hiss()-last)
-                y = 0.85*last*exp(-38*t) + 0.38*sin(w*(240-420*t))*exp(-24*t)
+                y = 0.34*last*exp(-90*t) + 0.24*sin(w*(310-230*t))*exp(-6*t)
+            case .win:
+                // Three rising notes, the last one left to ring.
+                for (n,f) in [523.25,659.25,783.99].enumerated() {
+                    let u = t-0.10*Double(n)
+                    if u > 0 { y += (0.20*sin(2*Double.pi*f*u)+0.06*sin(4*Double.pi*f*u))*(1-exp(-300*u))*exp(-(n == 2 ? 5.0 : 9.0)*u) }
+                }
             case .reject:
                 let u = t < 0.11 ? t : t-0.11
                 y = (t < 0.11 ? 0.30 : 0.20)*sin(2*Double.pi*u*(210-300*u))*exp(-26*u)
@@ -364,5 +382,29 @@ enum Tone:CaseIterable {
             let edge = min(1,min(t/0.0015,(seconds-t)/0.012))
             return Float(max(-1,min(1,y*max(0,edge))))
         }
+    }
+}
+
+/// How strongly the phone taps. Forming a bond is the payoff. Breaking one is
+/// a cost, so it is always the weaker of the two.
+enum Feel {
+    static func form(_ order:Int,_ energy:Int) -> Float {
+        let gain = Float(min(1,max(0,Double(energy)/850)))
+        return order >= 3 ? 1 : order == 2 ? 0.88+0.10*gain : 0.76+0.16*gain
+    }
+    static func rupture(_ energy:Int) -> Float { 0.40+0.14*Float(min(1,max(0,Double(energy)/850))) }
+}
+
+/// Skips every other frame of the idle wobble, which is too small and slow to
+/// need all of them. Time from a skipped frame is carried into the next.
+struct Pace {
+    private var carried = 0.0
+    private var calm = 0.0
+    mutating func step(_ dt:Double,busy:Bool) -> Double? {
+        calm = busy ? 0 : calm+dt
+        carried += dt
+        if calm > 0.5 && carried < 1.0/45 { return nil }
+        defer { carried = 0 }
+        return carried
     }
 }
