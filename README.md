@@ -2,6 +2,10 @@
 
 A native iPhone chemistry demo for iOS 17 and later. It uses SwiftUI, ARKit, RealityKit and Vision. The models ship in the app. No server, API key or external package is needed.
 
+<img src="media/demo.gif" width="300" alt="On a real desk in AR, a bond in 1-propanol is stretched until it snaps, and the pieces are rejoined to make isopropyl alcohol">
+
+Turning 1-propanol into isopropyl alcohol by hand, on a real desk. [Watch the full recording](media/demo.mp4) (1 min 44 s, no sound).
+
 
 ## Puzzles
 
